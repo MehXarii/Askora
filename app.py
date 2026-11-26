@@ -2,15 +2,19 @@ import streamlit as st
 import os
 import shutil
 import base64
-from config import APP_TITLE, APP_SUBTITLE, UPLOAD_DIR, FAISS_INDEX_PATH
+from config import UPLOAD_DIR, FAISS_INDEX_PATH, LLM_MODEL, CHUNK_SIZE, CHUNK_OVERLAP, TOP_K_RESULTS
 from src.pdf_processor import process_file
 from src.embeddings import build_faiss_index, load_faiss_index, index_exists
 from src.retriever import answer_question
-from src.quiz_generator import generate_mcqs, generate_marks_based_questions
+from src.quiz_generator import (
+    generate_mcqs,
+    generate_marks_based_questions,
+    generate_followup_mcq,
+)
 from src.summarizer import summarize_topic, SUMMARY_MODES
 from src.revision import generate_flashcards, generate_revision_sheet
 
-# Custom professional geometric "A" logo for ASKORA
+# Custom geometric "A" logo for ASKORA
 RAW_SVG = """<svg viewBox="0 0 100 100" xmlns="http://www.w3.org/2000/svg">
   <rect width="100" height="100" fill="#1E3A8A" rx="22"/>
   <g fill="#FFFFFF">
@@ -18,7 +22,6 @@ RAW_SVG = """<svg viewBox="0 0 100 100" xmlns="http://www.w3.org/2000/svg">
   </g>
 </svg>"""
 
-# Convert SVG to Base64 to safely embed as Favicon and Sidebar Image
 B64_SVG = base64.b64encode(RAW_SVG.encode("utf-8")).decode("utf-8")
 SVG_DATA_URI = f"data:image/svg+xml;base64,{B64_SVG}"
 
@@ -32,20 +35,67 @@ st.set_page_config(
 
 
 def load_css(file_name):
-    with open(file_name) as f:
-        st.markdown(f"<style>{f.read()}</style>", unsafe_allow_html=True)
+    if os.path.exists(file_name):
+        with open(file_name) as f:
+            st.markdown(f"<style>{f.read()}</style>", unsafe_allow_html=True)
 
 
 load_css("src/style.css")
 
-# Main Page Header - Tagline structured underneath the brand name
+SAMPLE_DIR = "samples"
+SAMPLE_FILES = []
+if os.path.isdir(SAMPLE_DIR):
+    SAMPLE_FILES = [
+        name for name in sorted(os.listdir(SAMPLE_DIR))
+        if name.lower().endswith((".pdf", ".docx", ".pptx"))
+    ]
+
+# ─── Session State Initialization ────────────────────────────
+defaults = {
+    "index": None,
+    "chunks": None,
+    "active_files": [],
+    "chat_history": [],
+    "last_quiz": None,
+    "quiz_submitted": False,
+    "followup_cache": {},
+    "last_summary": None,
+    "cards": [],
+    "cards_original": [],
+    "card_i": 0,
+    "show_back": False,
+    "got_it": 0,
+    "revision_sheet": None,
+    "revise_sources": [],
+    "confirm_reset": False,
+    "is_busy": False,
+}
+for k, v in defaults.items():
+    if k not in st.session_state:
+        st.session_state[k] = v
+
+# Recover active file list if index already exists on disk
+if st.session_state.index is None and index_exists():
+    idx, chks = load_faiss_index()
+    st.session_state.index = idx
+    st.session_state.chunks = chks
+    st.session_state.active_files = sorted(
+        {c["source"].split("\\")[-1].split("/")[-1] for c in chks}
+    )
+
+# ─── Header & Workflow Progression ───────────────────────────
 st.markdown(
     f"""
-    <div style="display:flex; align-items:center; gap:16px; padding-bottom:8px;">
-        <img src="{SVG_DATA_URI}" width="46" style="border-radius:8px;"/>
-        <div>
-            <div style="font-size:1.85rem; font-weight:800; letter-spacing:-0.03em; color:#1E3A8A; line-height:1.1;">ASKORA</div>
-            <div style="font-size:0.82rem; color:#64748B; font-weight:500; letter-spacing:0.02em; margin-top:3px;">AI That Actually Reads With You</div>
+    <div style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:12px; padding-bottom:6px;">
+        <div style="display:flex; align-items:center; gap:14px;">
+            <img src="{SVG_DATA_URI}" width="44" style="border-radius:8px;"/>
+            <div>
+                <div style="font-size:1.75rem; font-weight:800; letter-spacing:-0.03em; color:#1E3A8A; line-height:1.1;">ASKORA</div>
+                <div style="font-size:0.82rem; color:#64748B; font-weight:500; margin-top:2px;">Evidence-Grounded Study & Exam Assistant</div>
+            </div>
+        </div>
+        <div style="background:#EFF6FF; border:1px solid #DBEAFE; border-radius:8px; padding:6px 14px; font-size:0.8rem; font-weight:600; color:#1E3A8A;">
+            1. Upload &nbsp;→&nbsp; 2. Ask &nbsp;→&nbsp; 3. Practise &nbsp;→&nbsp; 4. Revise
         </div>
     </div>
     """,
@@ -54,100 +104,150 @@ st.markdown(
 
 st.divider()
 
-# ─── Session State ───────────────────────────────────────────
-if "index" not in st.session_state:
-    st.session_state.index = None
-if "chunks" not in st.session_state:
-    st.session_state.chunks = None
-if "chat_history" not in st.session_state:
-    st.session_state.chat_history = []
-if "last_quiz" not in st.session_state:
-    st.session_state.last_quiz = None
-if "last_summary" not in st.session_state:
-    st.session_state.last_summary = None
 
-# Revise tab state
-if "cards" not in st.session_state:
-    st.session_state.cards = []
-if "cards_original" not in st.session_state:
-    st.session_state.cards_original = []
-if "card_i" not in st.session_state:
-    st.session_state.card_i = 0
-if "show_back" not in st.session_state:
-    st.session_state.show_back = False
-if "got_it" not in st.session_state:
-    st.session_state.got_it = 0
-if "revision_sheet" not in st.session_state:
-    st.session_state.revision_sheet = None
-if "revise_sources" not in st.session_state:
-    st.session_state.revise_sources = []
-
-
-def render_confidence(conf: dict):
+# ─── Rendering Helpers ───────────────────────────────────────
+def render_retrieval_relevance(rel: dict):
+    """Display honest Retrieval Relevance indicator with explicit explanatory caption."""
     color_map = {"green": "#22C55E", "orange": "#F59E0B", "red": "#EF4444"}
-    bar_color = color_map.get(conf.get("color", "red"), "#EF4444")
+    bar_color = color_map.get(rel.get("color", "orange"), "#F59E0B")
+    pct = rel.get("percentage", 0)
+    label = rel.get("label", "Moderate match")
+
     st.markdown(
         f"""
-        <div style="margin-bottom:6px;">
-            <span style="font-size:0.78rem; color:{bar_color};
-                         font-weight:600; letter-spacing:0.02em;">
-                {conf['label'].upper()} &nbsp;·&nbsp; {conf['percentage']}%
+        <div style="margin-bottom:4px;">
+            <span style="font-size:0.76rem; color:{bar_color}; font-weight:700; letter-spacing:0.03em;">
+                RETRIEVAL RELEVANCE: {label.upper()} ({pct}%)
             </span>
         </div>
-        <div style="background:#E2E8F0; border-radius:99px;
-                    height:5px; width:100%; margin-bottom:14px;">
-            <div style="background:{bar_color}; width:{conf['percentage']}%;
-                        height:100%; border-radius:99px;
-                        transition: width 0.4s ease;"></div>
+        <div style="background:#E2E8F0; border-radius:99px; height:5px; width:100%; margin-bottom:4px;">
+            <div style="background:{bar_color}; width:{pct}%; height:100%; border-radius:99px;"></div>
         </div>
         """,
         unsafe_allow_html=True
     )
+    st.caption(
+        "This indicates how closely the retrieved text matches your question. "
+        "It is not a probability that the answer is correct."
+    )
 
 
-def render_sources(sources: list):
-    with st.expander(f"Sources ({len(sources)})"):
+def render_supporting_evidence(sources: list):
+    """Show exact supporting evidence (file, page/slide, quote) with expandable full passage."""
+    if not sources:
+        return
+
+    st.markdown("**Supporting evidence**")
+    for idx, src in enumerate(sources, start=1):
+        filename = src.get("source", "Document")
+        place = src.get("place") or src.get("label") or f"Page {src.get('page', '?')}"
+        full_passage = src.get("passage") or src.get("snippet", "")
+        words = full_passage.split()
+        short_quote = " ".join(words[:32]) + ("..." if len(words) > 32 else "")
+
+        st.markdown(
+            f"""
+            <div style="background:#F8FAFC; border-left:3px solid #2563EB; padding:10px 14px; border-radius:0 6px 6px 0; margin-bottom:6px;">
+                <div style="font-size:0.82rem; font-weight:700; color:#1E3A8A; margin-bottom:4px;">
+                    {filename} &nbsp;·&nbsp; {place}
+                </div>
+                <div style="font-size:0.86rem; color:#334155; font-style:italic;">
+                    “{short_quote}”
+                </div>
+            </div>
+            """,
+            unsafe_allow_html=True
+        )
+        with st.expander(f"Expand supporting passage ({filename} · {place})"):
+            st.write(full_passage)
+
+
+def render_revise_sources(sources: list):
+    if not sources:
+        return
+    with st.expander(f"Supporting source passages ({len(sources)})"):
         for src in sources:
             if isinstance(src, dict):
-                st.markdown(
-                    f"<p style='font-size:0.82rem; font-weight:600;"
-                    f"color:#0F172A; margin-bottom:2px;'>"
-                    f"{src['source']} &mdash; Page {src['page']}</p>",
-                    unsafe_allow_html=True
-                )
-                st.caption(f'"{src["snippet"]}"')
-                st.markdown(
-                    "<hr style='border-color:#F1F5F9; margin:8px 0;'/>",
-                    unsafe_allow_html=True
-                )
-            else:
-                st.write(f"{src}")
+                name = src.get("source", "Document")
+                low = name.lower()
+                if src.get("label"):
+                    place = src["label"]
+                elif low.endswith(".pptx"):
+                    place = f"Slide {src.get('page', '?')}"
+                elif low.endswith(".docx"):
+                    place = f"Section {src.get('page', '?')}"
+                else:
+                    place = f"Page {src.get('page', '?')}"
+
+                st.markdown(f"**{name} — {place}**")
+                st.caption(f'“{src.get("snippet", "")}”')
+                st.divider()
 
 
-def reset_project():
+def quiz_to_markdown(q_data: dict) -> str:
+    lines = [f"# {q_data.get('type', 'Quiz')} - {q_data.get('topic', '')}", ""]
+    for i, q in enumerate(q_data.get("questions", []), start=1):
+        if q_data.get("type") == "MCQs":
+            lines.append(f"**Q{i}. {q.get('question', '')}**")
+            for opt, text in (q.get("options") or {}).items():
+                lines.append(f"- {opt}. {text}")
+            lines.append(f"Answer: {q.get('correct', '')}")
+            if q.get("explanation"):
+                lines.append(f"Explanation: {q['explanation']}")
+            if q.get("source_ref"):
+                lines.append(f"Source: {q['source_ref']}")
+        else:
+            lines.append(f"**Q{i}. {q.get('question', '')}** ({q.get('marks', '')} marks)")
+            lines.append("Suggested answer points:")
+            for pt in q.get("answer_points", []):
+                lines.append(f"- {pt}")
+            if q.get("marking_breakdown"):
+                lines.append("Proposed marking breakdown (Practice rubric—not an official marking scheme):")
+                for row in q["marking_breakdown"]:
+                    lines.append(f"- {row.get('criterion', '')}: {row.get('marks', '')} mark(s)")
+            if q.get("source_ref"):
+                lines.append(f"Source: {q['source_ref']}")
+        lines.append("")
+    return "\n".join(lines)
+
+
+def execute_reset():
     try:
         if os.path.exists(UPLOAD_DIR):
             shutil.rmtree(UPLOAD_DIR)
         if os.path.exists(FAISS_INDEX_PATH):
             shutil.rmtree(FAISS_INDEX_PATH)
-        st.session_state.index = None
-        st.session_state.chunks = None
-        st.session_state.chat_history = []
-        st.session_state.last_quiz = None
-        st.session_state.last_summary = None
-        st.session_state.cards = []
-        st.session_state.cards_original = []
-        st.session_state.card_i = 0
-        st.session_state.show_back = False
-        st.session_state.got_it = 0
-        st.session_state.revision_sheet = None
-        st.session_state.revise_sources = []
-        st.success("Project reset. Ready for a fresh session.")
+        for k, v in defaults.items():
+            st.session_state[k] = [] if isinstance(v, list) else ({} if isinstance(v, dict) else v)
     except Exception as e:
         st.error(f"Reset failed: {str(e)}")
 
 
-# ─── Flashcard callbacks ─────────────────────────────────────
+def load_sample_pack():
+    with st.status("Preparing sample course pack...", expanded=True) as status:
+        try:
+            st.write("Step 1/2: Extracting text from sample documents...")
+            all_chunks = []
+            for name in SAMPLE_FILES:
+                all_chunks.extend(process_file(os.path.join(SAMPLE_DIR, name)))
+            if not all_chunks:
+                status.update(label="Extraction failed", state="error")
+                st.error("No text could be extracted from the sample files.")
+                return
+
+            st.write(f"Step 2/2: Building FAISS vector index ({len(all_chunks)} passages)...")
+            build_faiss_index(all_chunks)
+            index, chunks = load_faiss_index()
+            st.session_state.index = index
+            st.session_state.chunks = chunks
+            st.session_state.active_files = list(SAMPLE_FILES)
+            status.update(label="Document ready", state="complete", expanded=False)
+        except Exception as e:
+            status.update(label="Setup failed", state="error")
+            st.error(f"Could not load the sample pack: {str(e)[:100]}")
+
+
+# ─── Flashcard Callbacks ─────────────────────────────────────
 def flip_card():
     st.session_state.show_back = not st.session_state.show_back
 
@@ -157,7 +257,6 @@ def next_card(known: bool):
     if known:
         st.session_state.got_it += 1
     else:
-        # Missed cards go to the back of the deck so they come around again
         st.session_state.cards.append(st.session_state.cards[i])
     st.session_state.card_i += 1
     st.session_state.show_back = False
@@ -172,11 +271,20 @@ def restart_deck():
 
 # ─── Sidebar ─────────────────────────────────────────────────
 with st.sidebar:
-    # Sidebar Minimal Logo Brand Mark
-    sidebar_html = f'<div style="display:flex; align-items:center; margin-bottom:1.5rem; padding-bottom:1.2rem; border-bottom:1px solid #E2E8F0;"><img src="{SVG_DATA_URI}" width="44" style="border-radius:8px;"/></div>'
-    st.markdown(sidebar_html, unsafe_allow_html=True)
+    st.markdown(
+        f'<div style="display:flex; align-items:center; margin-bottom:1.2rem; padding-bottom:1rem; border-bottom:1px solid #E2E8F0;"><img src="{SVG_DATA_URI}" width="40" style="border-radius:8px;"/></div>',
+        unsafe_allow_html=True
+    )
 
-    st.header("Documents")
+    # Visible Document Ready State + Active File List
+    if st.session_state.index is not None and st.session_state.active_files:
+        st.success(f"Document ready ({len(st.session_state.chunks)} passages indexed)")
+        st.caption("**Selected files:**")
+        for fname in st.session_state.active_files:
+            st.markdown(f"<div style='font-size:0.8rem; color:#334155; padding-left:6px;'>• {fname}</div>", unsafe_allow_html=True)
+        st.divider()
+
+    st.header("1. Upload Material")
     uploaded_files = st.file_uploader(
         "Upload course material",
         type=["pdf", "docx", "pptx"],
@@ -184,213 +292,367 @@ with st.sidebar:
         label_visibility="collapsed"
     )
 
-    if uploaded_files and st.button("Process Documents", type="primary"):
-        with st.spinner("Processing..."):
+    if uploaded_files and st.button("Process Documents", type="primary", disabled=st.session_state.is_busy, use_container_width=True):
+        st.session_state.is_busy = True
+        with st.status("Processing uploaded files...", expanded=True) as status:
             try:
+                st.write("Step 1/2: Extracting text and page/slide locations...")
                 os.makedirs(UPLOAD_DIR, exist_ok=True)
                 all_chunks = []
+                names = []
                 for uploaded_file in uploaded_files:
                     save_path = os.path.join(UPLOAD_DIR, uploaded_file.name)
                     with open(save_path, "wb") as f:
                         f.write(uploaded_file.getbuffer())
                     chunks = process_file(save_path)
                     all_chunks.extend(chunks)
+                    names.append(uploaded_file.name)
 
                 if not all_chunks:
+                    status.update(label="Extraction failed", state="error")
                     st.error("No text could be extracted. Check your files and try again.")
                 else:
+                    st.write(f"Step 2/2: Indexing {len(all_chunks)} passages into FAISS...")
                     build_faiss_index(all_chunks)
                     index, chunks = load_faiss_index()
                     st.session_state.index = index
                     st.session_state.chunks = chunks
-                    st.success(f"{len(all_chunks)} passages indexed from {len(uploaded_files)} file(s).")
+                    st.session_state.active_files = names
+                    status.update(label="Document ready", state="complete", expanded=False)
             except Exception as e:
+                status.update(label="Processing failed", state="error")
                 st.error(f"Processing failed: {str(e)[:100]}")
+            finally:
+                st.session_state.is_busy = False
+        st.rerun()
 
-    if st.session_state.index is None and index_exists():
-        index, chunks = load_faiss_index()
-        st.session_state.index = index
-        st.session_state.chunks = chunks
-        st.info("Previous index loaded.")
+    if SAMPLE_FILES:
+        if st.button("Load sample course pack", use_container_width=True, disabled=st.session_state.is_busy):
+            st.session_state.is_busy = True
+            load_sample_pack()
+            st.session_state.is_busy = False
+            st.rerun()
 
     st.divider()
 
+    # Session History
     if st.session_state.chat_history:
-        st.header("This Session")
+        st.header("Session Questions")
         for i, chat in enumerate(reversed(st.session_state.chat_history)):
-            short_q = chat["question"][:45] + "..." if len(chat["question"]) > 45 else chat["question"]
+            short_q = chat["question"][:42] + "..." if len(chat["question"]) > 42 else chat["question"]
             st.caption(f"Q{len(st.session_state.chat_history) - i}. {short_q}")
 
         if st.button("Clear Chat", use_container_width=True):
             st.session_state.chat_history = []
             st.rerun()
+        st.divider()
+
+    # Reset Session with Confirmation
+    if not st.session_state.confirm_reset:
+        if st.button("Reset session", use_container_width=True, type="secondary"):
+            st.session_state.confirm_reset = True
+            st.rerun()
+    else:
+        st.warning("Clear all uploaded files, chat history, and quiz progress?")
+        c_yes, c_no = st.columns(2)
+        if c_yes.button("Confirm reset", type="primary", use_container_width=True):
+            execute_reset()
+            st.rerun()
+        if c_no.button("Cancel", use_container_width=True):
+            st.session_state.confirm_reset = False
+            st.rerun()
 
     st.divider()
 
-    if st.button("Reset Project", use_container_width=True, type="secondary"):
-        reset_project()
-        st.rerun()
+    # About / How It Works Panel (Keeps Technical Architecture Out of Main UI)
+    with st.expander("About / How it works"):
+        st.markdown(
+            f"""
+            **Askora** answers questions strictly from your uploaded course documents using Retrieval-Augmented Generation (RAG):
+            - **Extraction:** Parses PDF pages, PPTX slides, and DOCX sections with location metadata.
+            - **Chunking & Indexing:** Splits text (`{CHUNK_SIZE}` chars, `{CHUNK_OVERLAP}` overlap) into a local **FAISS** vector index.
+            - **Evidence-First Generation:** Retrieves the top `{TOP_K_RESULTS}` passages, generates an answer via **{LLM_MODEL}**, and displays only the passages supporting that answer.
+            """
+        )
 
-    st.divider()
-    st.markdown(
-        "<p class='powered-by'>Powered by Groq &nbsp;+&nbsp; FAISS</p>",
-        unsafe_allow_html=True
-    )
 
-# ─── Tabs ────────────────────────────────────────────────────
-tab1, tab2, tab3, tab4 = st.tabs(["Ask Askora", "Quiz Generator", "Summarizer", "Revise"])
+# ─── Main Tabs ───────────────────────────────────────────────
+tab1, tab2, tab3, tab4 = st.tabs(["Ask", "Practise", "Summarise", "Revise"])
 
+# ─── TAB 1: ASK (Evidence Inspection) ────────────────────────
 with tab1:
-    st.subheader("Ask anything from your documents")
-    st.caption("Upload your course material and get grounded answers, quizzes, and summaries — all sourced from your own files.")
+    st.subheader("Ask your course material")
+    st.caption("Every supported answer displays its exact source file, page or slide number, and expandable supporting passage.")
 
     if st.session_state.index is None:
-        st.warning("Upload and process your documents to get started.")
+        st.info("Upload and process a document in the sidebar (or load the sample course pack) to begin.")
     else:
         for chat in st.session_state.chat_history:
             with st.chat_message("user"):
                 st.write(chat["question"])
             with st.chat_message("assistant"):
-                if "confidence" in chat:
-                    render_confidence(chat["confidence"])
+                if "relevance" in chat:
+                    render_retrieval_relevance(chat["relevance"])
                 st.write(chat["answer"])
-                if chat["sources"]:
-                    render_sources(chat["sources"])
+                if chat.get("supported", True) and chat.get("sources"):
+                    render_supporting_evidence(chat["sources"])
 
+# ─── TAB 2: PRACTISE (Attempt -> Explain -> Practise Again & Exam Practice) ───
 with tab2:
-    st.subheader("Quiz Generator")
-    st.caption("Generate exam-ready MCQs and structured questions directly from your uploaded material.")
+    st.subheader("Exam & Concept Practice")
+    st.caption("Test your understanding before viewing solutions, or practise structured 2-, 5-, and 10-mark university exam questions.")
 
     if st.session_state.index is None:
-        st.warning("Upload and process your documents to get started.")
+        st.info("Upload and process a document in the sidebar to generate practice questions.")
     else:
-        quiz_type = st.selectbox(
-            "Quiz Type",
-            ["MCQs", "2 Marks Questions", "5 Marks Questions", "10 Marks Questions"]
+        practice_mode = st.selectbox(
+            "Practice Format",
+            [
+                "5-Question Quiz (Attempt → Explain → Practise Again)",
+                "2 Marks Practice Questions",
+                "5 Marks Practice Questions",
+                "10 Marks Practice Questions",
+            ]
         )
 
         col1, col2 = st.columns(2)
         with col1:
-            quiz_topic = st.text_input("Topic", placeholder="e.g. AI")
+            quiz_topic = st.text_input("Concept or Topic", placeholder="e.g. Deadlock, Shortest Path Routing")
         with col2:
-            if quiz_type == "MCQs":
-                num_q = st.slider("Number of Questions", 3, 20, 5)
-            elif quiz_type == "2 Marks Questions":
-                num_q = st.slider("Number of Questions", 2, 10, 3)
-            elif quiz_type == "5 Marks Questions":
+            if practice_mode.startswith("5-Question"):
+                num_q = st.slider("Number of Questions", 3, 10, 5)
+            elif practice_mode.startswith("2 Marks"):
                 num_q = st.slider("Number of Questions", 2, 8, 3)
+            elif practice_mode.startswith("5 Marks"):
+                num_q = st.slider("Number of Questions", 2, 6, 3)
             else:
-                num_q = st.slider("Number of Questions", 1, 5, 2)
+                num_q = st.slider("Number of Questions", 1, 4, 2)
 
-        if st.button("Generate Quiz", type="primary"):
-            if not quiz_topic:
-                st.error("Enter a topic first.")
+        if st.button("Generate Practice Set", type="primary", disabled=st.session_state.is_busy):
+            if not quiz_topic.strip():
+                st.error("Enter a topic from your uploaded material first.")
             else:
-                with st.spinner("Generating..."):
-                    if quiz_type == "MCQs":
+                st.session_state.is_busy = True
+                with st.spinner("Generating grounded practice questions..."):
+                    if practice_mode.startswith("5-Question"):
                         result = generate_mcqs(
                             quiz_topic, st.session_state.index,
                             st.session_state.chunks, num_q
                         )
-                    elif quiz_type == "2 Marks Questions":
+                        q_type = "MCQs"
+                    elif practice_mode.startswith("2 Marks"):
                         result = generate_marks_based_questions(
                             quiz_topic, st.session_state.index,
                             st.session_state.chunks, marks=2, num_questions=num_q
                         )
-                    elif quiz_type == "5 Marks Questions":
+                        q_type = "2 Marks Questions"
+                    elif practice_mode.startswith("5 Marks"):
                         result = generate_marks_based_questions(
                             quiz_topic, st.session_state.index,
                             st.session_state.chunks, marks=5, num_questions=num_q
                         )
+                        q_type = "5 Marks Questions"
                     else:
                         result = generate_marks_based_questions(
                             quiz_topic, st.session_state.index,
                             st.session_state.chunks, marks=10, num_questions=num_q
                         )
+                        q_type = "10 Marks Questions"
 
-                    if result.get("error"):
-                        st.error(result["message"])
-                    else:
-                        st.session_state.last_quiz = {
-                            "type": quiz_type,
-                            "topic": quiz_topic,
-                            "questions": result.get("questions", [])
-                        }
+                st.session_state.is_busy = False
+
+                if result.get("error"):
+                    st.error(result["message"])
+                else:
+                    st.session_state.last_quiz = {
+                        "type": q_type,
+                        "topic": quiz_topic,
+                        "questions": result.get("questions", [])
+                    }
+                    st.session_state.quiz_submitted = False
+                    st.session_state.followup_cache = {}
+                    st.rerun()
 
         if st.session_state.last_quiz:
             q_data = st.session_state.last_quiz
             st.markdown(f"### {q_data['type']} — {q_data['topic']}")
 
+            st.download_button(
+                "Download practice set (.md)",
+                data=quiz_to_markdown(q_data),
+                file_name="askora_practice.md",
+                mime="text/markdown",
+                key="download_quiz",
+            )
+
+            # Workflow A: Attempt -> Explain -> Practise Again
             if q_data["type"] == "MCQs":
-                for i, q in enumerate(q_data["questions"]):
+                questions = q_data["questions"]
+                for i, q in enumerate(questions):
                     st.markdown(f"**Q{i+1}. {q['question']}**")
-                    for opt, text in q["options"].items():
-                        st.write(f"  {opt}. {text}")
-                    with st.expander("Show Answer"):
-                        st.success(f"Correct: {q['correct']}")
-                        st.info(f"{q['explanation']}")
+                    opts = q.get("options", {})
+                    option_labels = [f"{k}. {v}" for k, v in opts.items()]
+                    st.radio(
+                        f"Choose an option for Q{i+1}",
+                        option_labels,
+                        index=None,
+                        key=f"mcq_choice_{i}",
+                        label_visibility="collapsed"
+                    )
+
+                if st.button("Check Answers", type="primary"):
+                    st.session_state.quiz_submitted = True
+
+                if st.session_state.quiz_submitted:
+                    score = 0
+                    missed_indices = []
+                    for i, q in enumerate(questions):
+                        selected = st.session_state.get(f"mcq_choice_{i}")
+                        selected_letter = selected.split(".")[0] if selected else None
+                        if selected_letter == q.get("correct"):
+                            score += 1
+                        else:
+                            missed_indices.append(i)
+
+                    st.info(f"**Result: {score} / {len(questions)} correct**")
+                    if missed_indices:
+                        st.caption(f"Review these concepts: Questions {', '.join(str(idx + 1) for idx in missed_indices)}")
                     st.divider()
+
+                    for i, q in enumerate(questions):
+                        selected = st.session_state.get(f"mcq_choice_{i}")
+                        selected_letter = selected.split(".")[0] if selected else "None"
+                        correct_letter = q.get("correct")
+                        opts = q.get("options", {})
+
+                        st.markdown(f"**Q{i+1}. {q['question']}**")
+                        if selected_letter == correct_letter:
+                            st.success(f"Correct ({correct_letter}. {opts.get(correct_letter, '')}) — {q.get('explanation', '')}")
+                        else:
+                            st.error(f"Your answer: {selected or 'Unanswered'} | Correct: {correct_letter}. {opts.get(correct_letter, '')}")
+                            st.info(f"**Explanation:** {q.get('explanation', '')}")
+
+                        if q.get("source_ref"):
+                            st.caption(f"Source: {q['source_ref']}")
+                        if q.get("supporting_passage"):
+                            with st.expander(f"View supporting passage (Q{i+1})"):
+                                st.write(f"“{q['supporting_passage']}”")
+
+                        # Practise Again option for missed items
+                        if selected_letter != correct_letter:
+                            if i not in st.session_state.followup_cache:
+                                if st.button(f"Practise one new question on this concept (Q{i+1})", key=f"fup_btn_{i}"):
+                                    with st.spinner("Generating follow-up practice question..."):
+                                        res = generate_followup_mcq(
+                                            q["question"],
+                                            st.session_state.index,
+                                            st.session_state.chunks
+                                        )
+                                        st.session_state.followup_cache[i] = res
+                                        st.rerun()
+                            else:
+                                cached = st.session_state.followup_cache[i]
+                                if cached.get("error"):
+                                    st.warning(cached["message"])
+                                else:
+                                    fq = cached["followup"]
+                                    st.markdown(f"**Follow-up Practice (Q{i+1}):** {fq['question']}")
+                                    f_opts = [f"{k}. {v}" for k, v in fq.get("options", {}).items()]
+                                    f_pick = st.radio("Select follow-up answer:", f_opts, index=None, key=f"fup_radio_{i}")
+                                    if f_pick:
+                                        if f_pick.split(".")[0] == fq.get("correct"):
+                                            st.success(f"Correct! {fq.get('explanation', '')}")
+                                        else:
+                                            st.error(f"Correct answer is {fq.get('correct')}. {fq.get('explanation', '')}")
+                                        if fq.get("source_ref"):
+                                            st.caption(f"Source: {fq['source_ref']}")
+                        st.divider()
+
+            # Workflow B: Deliberate 2-, 5-, and 10-Mark Exam Practice
             else:
                 for i, q in enumerate(q_data["questions"]):
                     marks = q.get("marks", "")
                     st.markdown(f"**Q{i+1}. {q['question']}** ({marks} marks)")
-                    with st.expander("Show Answer"):
-                        st.success(q["answer"])
-                        if q.get("key_points"):
-                            st.markdown("**Key Points:**")
-                            for point in q["key_points"]:
-                                st.write(f"- {point}")
+                    with st.expander("View suggested answer points & marking breakdown"):
+                        st.markdown("**Suggested answer points:**")
+                        for pt in q.get("answer_points", []):
+                            st.write(f"- {pt}")
+
+                        if q.get("marking_breakdown"):
+                            st.markdown("**Proposed marking breakdown:**")
+                            breakdown_rows = [
+                                {"Suggested allocation": row.get("criterion", ""), "Marks": row.get("marks", "")}
+                                for row in q["marking_breakdown"]
+                            ]
+                            st.table(breakdown_rows)
+                            st.caption("Practice rubric—not an official marking scheme.")
+
+                        if q.get("source_ref"):
+                            st.caption(f"Source: {q['source_ref']}")
+                        if q.get("supporting_passage"):
+                            st.markdown(f"> “{q['supporting_passage']}”")
                     st.divider()
 
+# ─── TAB 3: SUMMARISE ────────────────────────────────────────
 with tab3:
-    st.subheader("Summarizer")
-    st.caption("Get concise, structured summaries of any topic from your uploaded documents.")
+    st.subheader("Summarise")
+    st.caption("Create structured study summaries grounded in your uploaded material.")
 
     if st.session_state.index is None:
-        st.warning("Upload and process your documents to get started.")
+        st.info("Upload and process a document in the sidebar to summarise topics.")
     else:
         col1, col2 = st.columns(2)
         with col1:
-            summary_topic = st.text_input("Topic to summarize", placeholder="e.g. AI/ML")
+            summary_topic = st.text_input("Topic to summarise", placeholder="e.g. Process Scheduling")
         with col2:
-            summary_mode = st.selectbox("Summary Mode", list(SUMMARY_MODES.keys()))
+            summary_mode = st.selectbox("Summary Style", list(SUMMARY_MODES.keys()))
 
-        if st.button("Summarize", type="primary"):
-            if not summary_topic:
+        if st.button("Summarise", type="primary", disabled=st.session_state.is_busy):
+            if not summary_topic.strip():
                 st.error("Enter a topic first.")
             else:
-                with st.spinner("Summarizing..."):
+                st.session_state.is_busy = True
+                with st.spinner("Generating grounded summary..."):
                     result = summarize_topic(
                         summary_topic,
                         st.session_state.index,
                         st.session_state.chunks,
                         summary_mode
                     )
-                    if result.get("error"):
-                        st.error(result["message"])
-                    else:
-                        st.session_state.last_summary = {
-                            "topic": summary_topic,
-                            "mode": summary_mode,
-                            "text": result.get("text", "")
-                        }
+                st.session_state.is_busy = False
+                if result.get("error"):
+                    st.error(result["message"])
+                else:
+                    st.session_state.last_summary = {
+                        "topic": summary_topic,
+                        "mode": summary_mode,
+                        "text": result.get("text", "")
+                    }
 
         if st.session_state.last_summary:
             s_data = st.session_state.last_summary
             st.markdown(
-                f"<p style='font-size:0.78rem; font-weight:600; color:#94A3B8;"
+                f"<p style='font-size:0.78rem; font-weight:600; color:#64748B;"
                 f"letter-spacing:0.06em; text-transform:uppercase;'>"
                 f"{s_data['mode']} &nbsp;—&nbsp; {s_data['topic']}</p>",
                 unsafe_allow_html=True
             )
             st.markdown(s_data["text"])
+            st.download_button(
+                "Download summary (.md)",
+                data=f"# {s_data['mode']} summary - {s_data['topic']}\n\n{s_data['text']}",
+                file_name="askora_summary.md",
+                mime="text/markdown",
+                key="download_summary",
+            )
 
+# ─── TAB 4: REVISE ───────────────────────────────────────────
 with tab4:
     st.subheader("Revise")
-    st.caption("Turn your slides into flashcards and a one-page revision sheet, using the wording from your own notes.")
+    st.caption("Convert lecture passages into active-recall flashcards or a one-page revision sheet.")
 
     if st.session_state.index is None:
-        st.warning("Upload and process your documents to get started.")
+        st.info("Upload and process a document in the sidebar to generate revision material.")
     else:
         rev_topic = st.text_input("Topic", placeholder="e.g. OSI Model", key="rev_topic")
         rev_mode = st.radio("Format", ["Flashcards", "Revision Sheet"], horizontal=True)
@@ -399,11 +661,12 @@ with tab4:
         if rev_mode == "Flashcards":
             num_cards = st.slider("Number of cards", 5, 20, 10)
 
-        if st.button("Generate", type="primary", key="rev_generate"):
+        if st.button("Generate Revision Set", type="primary", key="rev_generate", disabled=st.session_state.is_busy):
             if not rev_topic.strip():
                 st.error("Enter a topic first.")
             else:
-                with st.spinner("Preparing your revision material..."):
+                st.session_state.is_busy = True
+                with st.spinner("Preparing revision material..."):
                     if rev_mode == "Flashcards":
                         res = generate_flashcards(
                             rev_topic, num_cards,
@@ -414,6 +677,7 @@ with tab4:
                             rev_topic,
                             st.session_state.index, st.session_state.chunks
                         )
+                st.session_state.is_busy = False
 
                 if res.get("error"):
                     st.error(res["message"])
@@ -428,13 +692,14 @@ with tab4:
         if rev_mode == "Flashcards" and st.session_state.cards:
             cards = st.session_state.cards
             i = st.session_state.card_i
+            total = len(st.session_state.cards_original)
 
             if i >= len(cards):
-                st.success(f"Deck finished. You marked {st.session_state.got_it} cards as known.")
+                st.success(f"Deck finished. Mastered {st.session_state.got_it} of {total} cards.")
                 st.button("Restart deck", on_click=restart_deck)
             else:
                 card = cards[i]
-                st.caption(f"Card {i + 1} of {len(cards)}")
+                st.caption(f"Card {i + 1} of {len(cards)}  |  Mastered: {st.session_state.got_it} of {total}")
                 st.markdown(f"### {card['front']}")
 
                 if st.session_state.show_back:
@@ -448,34 +713,41 @@ with tab4:
         if rev_mode == "Revision Sheet" and st.session_state.revision_sheet:
             st.markdown(st.session_state.revision_sheet)
             st.download_button(
-                "Download sheet",
+                "Download sheet (.md)",
                 data=st.session_state.revision_sheet,
                 file_name="askora_revision_sheet.md",
                 mime="text/markdown",
+                key="download_sheet",
             )
 
         if st.session_state.revise_sources:
-            render_sources(st.session_state.revise_sources)
+            render_revise_sources(st.session_state.revise_sources)
 
-# ─── Chat input: must stay last and outside the tabs so it docks to the bottom ───
+# ─── Bottom Chat Input (Docked Outside Tabs) ──────────────────
 if st.session_state.index is not None:
-    question = st.chat_input("Ask a question from your course material...")
-    if question:
-        with st.spinner("Thinking..."):
+    question = st.chat_input(
+        "Ask a question from your selected course material...",
+        disabled=st.session_state.is_busy
+    )
+    if question and not st.session_state.is_busy:
+        st.session_state.is_busy = True
+        with st.spinner("Searching lecture passages and generating grounded answer..."):
             result = answer_question(
                 question,
                 st.session_state.index,
                 st.session_state.chunks,
                 chat_history=st.session_state.chat_history
             )
+        st.session_state.is_busy = False
 
         if result.get("error"):
             st.error(result["message"])
         else:
             st.session_state.chat_history.append({
                 "question": question,
+                "supported": result.get("supported", True),
                 "answer": result["answer"],
                 "sources": result["sources"],
-                "confidence": result["confidence"]
+                "relevance": result["relevance"],
             })
             st.rerun()

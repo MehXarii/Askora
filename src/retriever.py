@@ -1,118 +1,125 @@
 import os
+import json
 import streamlit as st
-import groq
 from groq import Groq
 from config import API_KEY, LLM_MODEL, TOP_K_RESULTS
 from src.embeddings import search_index
 
 
-def _clean_key(key):
-    """Remove stray spaces, newlines and quotes that often sneak in when pasting."""
-    if not key:
-        return None
-    return str(key).strip().strip('"').strip("'").strip()
-
-
-def resolve_api_key():
-    key = _clean_key(API_KEY)
+def get_groq_client():
+    key = API_KEY
     if not key:
         try:
-            for name in ("API_KEY", "GROQ_API_KEY"):
-                if name in st.secrets:
-                    key = _clean_key(st.secrets[name])
-                    break
+            if "API_KEY" in st.secrets:
+                key = st.secrets["API_KEY"]
+            elif "GROQ_API_KEY" in st.secrets:
+                key = st.secrets["GROQ_API_KEY"]
         except Exception:
             pass
     if not key:
-        key = _clean_key(os.getenv("API_KEY") or os.getenv("GROQ_API_KEY"))
-    return key
-
-
-def get_groq_client():
-    key = resolve_api_key()
-    if not key:
-        return None
+        key = os.getenv("API_KEY") or os.getenv("GROQ_API_KEY")
     return Groq(api_key=key)
 
 
-def list_chat_models(client) -> list:
-    """Ask Groq which models this key can actually use."""
-    try:
-        models = client.models.list()
-        ids = [m.id for m in models.data]
-        skip = ("whisper", "orpheus", "guard", "tts")
-        return [i for i in ids if not any(s in i.lower() for s in skip)]
-    except Exception:
-        return []
+client = get_groq_client()
+
+INSUFFICIENT_MSG = (
+    "I could not find enough supporting information in the selected material. "
+    "Try selecting another file or rephrasing the question."
+)
 
 
-def describe_groq_error(e: Exception, client) -> str:
-    if isinstance(e, groq.AuthenticationError):
-        key = resolve_api_key() or ""
-        return (
-            f"Groq rejected the API key (401). The key the app loaded is {len(key)} "
-            f"characters long and starts with {key[:4]!r}. A valid Groq key starts with 'gsk_'. "
-            "Create a new key at console.groq.com, paste it into Streamlit Secrets as "
-            'API_KEY = "gsk_..." on a single line, save, then reboot the app.'
-        )
-    if isinstance(e, groq.NotFoundError):
-        available = list_chat_models(client)
-        msg = f"The model '{LLM_MODEL}' is not available on this Groq account (404)."
-        if available:
-            msg += (
-                " Models your key can use: " + ", ".join(available[:12])
-                + ". Copy one into LLM_MODEL in config.py."
-            )
-        return msg
-    if isinstance(e, groq.PermissionDeniedError):
-        return "Your Groq account is not allowed to use this model (403). Choose another model in config.py."
-    if isinstance(e, groq.RateLimitError):
-        return "Rate limit reached (429). Wait a minute and try again."
-    if isinstance(e, (groq.APIConnectionError, groq.APITimeoutError)):
-        return "Could not reach Groq. Check the internet connection and try again."
-    if isinstance(e, groq.BadRequestError):
-        return f"Groq rejected the request (400): {str(e)[:200]}"
-    return f"Unexpected error ({type(e).__name__}): {str(e)[:200]}"
-
-
-def build_context(chunks: list[dict]) -> str:
-    context_parts = []
-    for chunk in chunks:
-        source = chunk["source"].split("\\")[-1].split("/")[-1]
-        context_parts.append(
-            f"[Source: {source} | Page {chunk['page']}]\n{chunk['text']}"
-        )
-    return "\n\n---\n\n".join(context_parts)
+def describe_groq_error(e: Exception) -> str:
+    """Return a clean, user-friendly error message for Groq API or network issues."""
+    error_type = type(e).__name__
+    err_str = str(e).lower()
+    if "Connection" in error_type or "timeout" in err_str:
+        return "🌐 Connection Error: Unable to reach the AI service. Check your internet connection and try again."
+    if "rate_limit" in err_str or "429" in err_str:
+        return "⏱️ Rate Limit: Too many requests. Please wait a moment and try again."
+    if "authentication" in err_str or "401" in err_str or "invalid" in err_str or "groqerror" in error_type.lower():
+        return "🔑 Authentication Error: Missing or invalid API key. Check your configuration."
+    return f"⚠️ Error: {str(e)[:100]}"
 
 
 def make_snippet(text: str, max_words: int = 35) -> str:
-    """Create a short preview snippet from a chunk's text."""
-    words = text.strip().split()
-    snippet = " ".join(words[:max_words])
-    if len(words) > max_words:
-        snippet += "..."
-    return snippet
+    """Create a concise excerpt from a passage."""
+    cleaned = " ".join((text or "").split())
+    words = cleaned.split()
+    if len(words) <= max_words:
+        return cleaned
+    return " ".join(words[:max_words]) + "..."
 
 
-def calculate_confidence(chunks: list[dict]) -> dict:
-    """Convert cosine similarity score into a clean 0-100 confidence percentage with color."""
+def _format_place(chunk: dict) -> str:
+    """Format location cleanly: Slide N for PPTX, Page N for PDF, Section for DOCX."""
+    source_name = chunk["source"].split("\\")[-1].split("/")[-1].lower()
+    if chunk.get("label"):
+        return chunk["label"]
+    if source_name.endswith(".pptx"):
+        return f"Slide {chunk.get('page', '?')}"
+    if source_name.endswith(".docx"):
+        return f"Section {chunk.get('page', '?')}"
+    return f"Page {chunk.get('page', '?')}"
+
+
+def build_context(chunks: list[dict]) -> str:
+    """Build plain formatted context from retrieved chunks."""
+    context_parts = []
+    for chunk in chunks:
+        source = chunk["source"].split("\\")[-1].split("/")[-1]
+        place = _format_place(chunk)
+        context_parts.append(f"[Source: {source} · {place}]\n{chunk['text'].strip()}")
+    return "\n\n---\n\n".join(context_parts)
+
+
+def build_tagged_context(chunks: list[dict]) -> tuple[str, dict]:
+    """Build numbered passage tags so the LLM can cite ONLY the chunks it actually used."""
+    context_parts = []
+    chunk_lookup = {}
+    for idx, chunk in enumerate(chunks, start=1):
+        tag_id = f"PASSAGE_{idx}"
+        source = chunk["source"].split("\\")[-1].split("/")[-1]
+        place = _format_place(chunk)
+        chunk_lookup[tag_id] = {
+            "source": source,
+            "place": place,
+            "passage": chunk["text"].strip(),
+            "snippet": make_snippet(chunk["text"]),
+            "score": round(float(chunk.get("score", 0.0)), 3),
+        }
+        context_parts.append(
+            f"[{tag_id} | {source} · {place}]\n{chunk['text'].strip()}"
+        )
+    return "\n\n---\n\n".join(context_parts), chunk_lookup
+
+
+def calculate_retrieval_relevance(chunks: list[dict]) -> dict:
+    """Convert cosine similarity into an honest Retrieval Relevance indicator."""
     if not chunks:
-        return {"label": "Low relevance", "percentage": 15, "color": "red"}
+        return {"label": "Low match", "percentage": 10, "color": "red", "raw_score": 0.0}
 
+    top_score = max(chunk["score"] for chunk in chunks)
     avg_score = sum(chunk["score"] for chunk in chunks) / len(chunks)
-    percentage = max(10, min(98, int((avg_score / 0.65) * 100)))
+    blended = (0.6 * top_score) + (0.4 * avg_score)
+    percentage = max(10, min(98, int((blended / 0.65) * 100)))
 
     if percentage >= 60:
-        label = "High relevance"
+        label = "Strong match"
         color = "green"
     elif percentage >= 35:
-        label = "Moderate relevance"
+        label = "Moderate match"
         color = "orange"
     else:
-        label = "Low relevance"
+        label = "Weak match"
         color = "red"
 
-    return {"label": label, "percentage": percentage, "color": color}
+    return {
+        "label": label,
+        "percentage": percentage,
+        "color": color,
+        "raw_score": round(float(top_score), 3),
+    }
 
 
 def build_chat_history_messages(chat_history: list[dict]) -> list[dict]:
@@ -123,44 +130,60 @@ def build_chat_history_messages(chat_history: list[dict]) -> list[dict]:
     return messages
 
 
+def _parse_grounded_response(raw_text: str) -> dict:
+    try:
+        cleaned = raw_text.strip()
+        if "```json" in cleaned:
+            cleaned = cleaned.split("```json")[1].split("```")[0].strip()
+        elif "```" in cleaned:
+            cleaned = cleaned.split("```")[1].split("```")[0].strip()
+        return json.loads(cleaned)
+    except Exception:
+        return {"supported": True, "answer": raw_text.strip(), "used_passages": []}
+
+
 def answer_question(query: str, index, chunks: list[dict], chat_history: list[dict] = None) -> dict:
-    client = get_groq_client()
-    if client is None:
-        return {
-            "error": True,
-            "message": "No API key found. Add API_KEY to your Streamlit Secrets, save, and reboot the app."
-        }
+    retrieval_query = query
+    if chat_history and len(query.split()) <= 8:
+        last_turn = chat_history[-1]
+        retrieval_query = f"{last_turn['question']} {query}"
 
-    relevant_chunks = search_index(query, index, chunks, top_k=TOP_K_RESULTS)
+    relevant_chunks = search_index(retrieval_query, index, chunks, top_k=TOP_K_RESULTS)
+    relevance = calculate_retrieval_relevance(relevant_chunks)
 
-    if not relevant_chunks:
+    if not relevant_chunks or relevance["raw_score"] < 0.22:
         return {
             "error": False,
-            "answer": "I couldn't find relevant information in the uploaded documents.",
+            "supported": False,
+            "answer": INSUFFICIENT_MSG,
             "sources": [],
-            "confidence": {"label": "Low relevance", "percentage": 10, "color": "red"}
+            "relevance": relevance,
         }
 
-    context = build_context(relevant_chunks)
-    confidence = calculate_confidence(relevant_chunks)
+    context, chunk_lookup = build_tagged_context(relevant_chunks)
 
-    system_prompt = """You are Askora, a smart academic assistant. Answer the student's question 
-using ONLY the context provided. If the answer is not in the context, 
-say "I don't have enough information in the uploaded documents to answer this."
-Answer clearly and in an academic tone. You remember the conversation history 
-and can refer back to previous questions and answers."""
+    system_prompt = f"""You are Askora, an evidence-grounded academic assistant.
+Use the conversation history ONLY to resolve pronouns or follow-up references (such as "explain the second condition"), while using ONLY the tagged passages below as factual evidence.
+
+Rules:
+1. If the tagged passages do NOT contain enough information to answer the question, set "supported" to false, set "answer" to "{INSUFFICIENT_MSG}", and set "used_passages" to [].
+2. Never use outside knowledge or guess missing facts.
+3. In "used_passages", list ONLY the exact passage IDs (e.g., ["PASSAGE_1"]) that directly support your answer—do not list unused passages.
+
+Return ONLY valid JSON in this exact format:
+{{
+  "supported": true,
+  "answer": "Clear, well-structured academic answer grounded strictly in the passages.",
+  "used_passages": ["PASSAGE_1"]
+}}"""
 
     messages = [{"role": "system", "content": system_prompt}]
-
     if chat_history:
         messages.extend(build_chat_history_messages(chat_history))
 
     messages.append({
         "role": "user",
-        "content": f"""Context from uploaded documents:
-{context}
-
-Current Question: {query}"""
+        "content": f"Tagged Course Passages:\n{context}\n\nStudent Question: {query}"
     })
 
     try:
@@ -169,24 +192,42 @@ Current Question: {query}"""
             messages=messages
         )
     except Exception as e:
-        return {"error": True, "message": describe_groq_error(e, client)}
+        return {
+            "error": True,
+            "message": describe_groq_error(e)
+        }
 
-    sources = []
+    parsed = _parse_grounded_response(response.choices[0].message.content)
+    supported = parsed.get("supported", True)
+    answer_text = parsed.get("answer", "").strip() or INSUFFICIENT_MSG
+
+    if not supported or INSUFFICIENT_MSG[:40].lower() in answer_text.lower():
+        return {
+            "error": False,
+            "supported": False,
+            "answer": INSUFFICIENT_MSG,
+            "sources": [],
+            "relevance": relevance,
+        }
+
+    supporting_sources = []
     seen = set()
-    for chunk in relevant_chunks:
-        source_name = chunk["source"].split("\\")[-1].split("/")[-1]
-        key = f"{source_name}-{chunk['page']}"
-        if key not in seen:
-            seen.add(key)
-            sources.append({
-                "source": source_name,
-                "page": chunk["page"],
-                "snippet": make_snippet(chunk["text"])
-            })
+    used_ids = parsed.get("used_passages") or []
+    for pid in used_ids:
+        item = chunk_lookup.get(pid)
+        if item:
+            dedup_key = f"{item['source']}-{item['place']}"
+            if dedup_key not in seen:
+                seen.add(dedup_key)
+                supporting_sources.append(item)
+
+    if not supporting_sources and "PASSAGE_1" in chunk_lookup:
+        supporting_sources.append(chunk_lookup["PASSAGE_1"])
 
     return {
         "error": False,
-        "answer": response.choices[0].message.content or "The model returned an empty answer. Please try again.",
-        "sources": sources,
-        "confidence": confidence
+        "supported": True,
+        "answer": answer_text,
+        "sources": supporting_sources,
+        "relevance": relevance,
     }
