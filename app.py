@@ -1,7 +1,9 @@
-import streamlit as st
+import inspect
 import os
 import shutil
 import base64
+import streamlit as st
+import streamlit.components.v1 as components
 from config import UPLOAD_DIR, FAISS_INDEX_PATH, LLM_MODEL, CHUNK_SIZE, CHUNK_OVERLAP, TOP_K_RESULTS
 from src.pdf_processor import process_file
 from src.embeddings import build_faiss_index, load_faiss_index, index_exists
@@ -34,13 +36,189 @@ st.set_page_config(
 )
 
 
+def _basename(path_str: str) -> str:
+    return (path_str or "").replace("\\", "/").split("/")[-1].strip()
+
+
+def _clean_source_name(raw_source: str, fallback: str = "Document") -> str:
+    """Return a clean file name without directory prefixes or slashes."""
+    if not raw_source:
+        return fallback
+    cleaned = _basename(str(raw_source))
+    return cleaned or fallback
+
+
+def _normalize_chunks_source(chunks: list[dict], forced_name: str | None = None) -> list[dict]:
+    """Ensure every chunk stores a clean file name in chunk['source']."""
+    for ch in chunks or []:
+        if isinstance(ch, dict):
+            base = forced_name if forced_name else ch.get("source", "")
+            ch["source"] = _clean_source_name(base)
+    return chunks
+
+
+def _normalize_mcq_options(raw_options) -> dict[str, str]:
+    """Normalize MCQ options whether returned as a dict or a list of strings."""
+    if isinstance(raw_options, dict):
+        return {str(k).strip().upper(): str(v).strip() for k, v in raw_options.items()}
+
+    normalized: dict[str, str] = {}
+    letters = ["A", "B", "C", "D", "E", "F"]
+    if isinstance(raw_options, list):
+        for idx, item in enumerate(raw_options):
+            s = str(item).strip()
+            if len(s) >= 2 and s[0].upper() in letters and s[1] in (".", ")", ":"):
+                key = s[0].upper()
+                val = s[2:].strip()
+            else:
+                key = letters[idx] if idx < len(letters) else str(idx + 1)
+                val = s
+            normalized[key] = val
+    return normalized
+
+
+def _extract_correct_letter(q: dict, opts: dict[str, str]) -> str:
+    """Extract normalized answer letter (e.g., 'A'..'D') across possible generator keys."""
+    for key in ("correct", "answer", "correct_answer", "correct_option"):
+        val = q.get(key)
+        if val is None:
+            continue
+        s = str(val).strip()
+        if not s:
+            continue
+        first = s[0].upper()
+        if first in opts and (len(s) == 1 or s[1] in (".", ")", ":", " ", "-")):
+            return first
+        for letter, text in opts.items():
+            if s.lower() == text.lower() or s.lower() == f"{letter.lower()}. {text.lower()}":
+                return letter
+        if first.isalpha():
+            return first
+    return ""
+
+
+def _call_marks_generator(
+    topic: str,
+    index,
+    chunks: list[dict],
+    marks: int,
+    num_questions: int,
+    active_files: list[str],
+):
+    """Call generate_marks_based_questions safely across different signature layouts."""
+    sig = inspect.signature(generate_marks_based_questions)
+    params = sig.parameters
+    accepts_kwargs = any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+
+    extra_kwargs = {}
+    for name, val in (
+        ("num_questions", num_questions),
+        ("num_q", num_questions),
+        ("count", num_questions),
+        ("n", num_questions),
+    ):
+        if name in params or accepts_kwargs:
+            extra_kwargs[name] = val
+            break
+
+    if "active_files" in params or accepts_kwargs:
+        extra_kwargs["active_files"] = active_files
+
+    attempts = [
+        ((topic, marks, index, chunks), extra_kwargs),
+        ((topic, index, chunks, marks), extra_kwargs),
+        ((topic, index, marks, chunks), extra_kwargs),
+        ((topic, marks, index, chunks), {}),
+        ((topic, index, chunks, marks), {}),
+        ((topic, index, marks, chunks), {}),
+    ]
+
+    last_err = None
+    for pos_args, kw_args in attempts:
+        try:
+            return generate_marks_based_questions(*pos_args, **kw_args)
+        except TypeError as exc:
+            last_err = exc
+
+    raise last_err
+
+
+def _call_followup_generator(
+    original_question: dict,
+    user_choice: str,
+    index,
+    chunks: list[dict],
+    active_files: list[str],
+):
+    """Call generate_followup_mcq matching (original_question, user_choice, index, chunks)."""
+    sig = inspect.signature(generate_followup_mcq)
+    params = sig.parameters
+    accepts_kwargs = any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+
+    kwargs = {}
+    if "active_files" in params or accepts_kwargs:
+        kwargs["active_files"] = active_files
+
+    attempts = [
+        ((original_question, user_choice, index, chunks), kwargs),
+        ((original_question, user_choice, index, chunks), {}),
+        ((original_question, index, chunks), kwargs),
+        ((original_question, index, chunks), {}),
+    ]
+
+    last_err = None
+    for pos_args, kw_args in attempts:
+        try:
+            return generate_followup_mcq(*pos_args, **kw_args)
+        except TypeError as exc:
+            last_err = exc
+
+    raise last_err
+
+
 def load_css(file_name):
     if os.path.exists(file_name):
-        with open(file_name) as f:
+        with open(file_name, encoding="utf-8") as f:
             st.markdown(f"<style>{f.read()}</style>", unsafe_allow_html=True)
 
 
 load_css("src/style.css")
+
+# Keep fixed chat bar aligned with sidebar & visible ONLY when the "Ask" tab is selected
+components.html(
+    """
+    <script>
+    (function() {
+        const parentDoc = window.parent.document;
+        function syncAskChatBar() {
+            const sidebar = parentDoc.querySelector('[data-testid="stSidebar"]');
+            const isExpanded = sidebar && sidebar.getAttribute('aria-expanded') === 'true' && sidebar.offsetWidth > 0;
+            const offset = isExpanded ? sidebar.offsetWidth : 0;
+            parentDoc.documentElement.style.setProperty('--sidebar-offset', offset + 'px');
+
+            const tabs = Array.from(parentDoc.querySelectorAll('[data-baseweb="tab"]'));
+            const askTab = tabs.find(t => t.textContent && t.textContent.trim() === 'Ask');
+            const isAskActive = askTab ? askTab.getAttribute('aria-selected') === 'true' : true;
+
+            const chatInputs = parentDoc.querySelectorAll('[data-testid="stChatInput"]');
+            chatInputs.forEach(el => {
+                el.style.display = isAskActive ? 'block' : 'none';
+            });
+        }
+
+        syncAskChatBar();
+        const observer = new MutationObserver(syncAskChatBar);
+        observer.observe(parentDoc.body, { attributes: true, childList: true, subtree: true });
+        window.parent.addEventListener('resize', syncAskChatBar);
+    })();
+    </script>
+    """,
+    height=0,
+)
 
 SAMPLE_DIR = "samples"
 SAMPLE_FILES = []
@@ -54,6 +232,7 @@ if os.path.isdir(SAMPLE_DIR):
 defaults = {
     "index": None,
     "chunks": None,
+    "all_files": [],
     "active_files": [],
     "chat_history": [],
     "last_quiz": None,
@@ -75,13 +254,28 @@ for k, v in defaults.items():
         st.session_state[k] = v
 
 # Recover active file list if index already exists on disk
-if st.session_state.index is None and index_exists():
-    idx, chks = load_faiss_index()
+if st.session_state.index is None and index_exists(FAISS_INDEX_PATH):
+    idx, chks = load_faiss_index(FAISS_INDEX_PATH)
+    chks = _normalize_chunks_source(chks)
     st.session_state.index = idx
     st.session_state.chunks = chks
-    st.session_state.active_files = sorted(
-        {c["source"].split("\\")[-1].split("/")[-1] for c in chks}
-    )
+    recovered = sorted({c["source"] for c in chks})
+    st.session_state.all_files = recovered
+    st.session_state.active_files = list(recovered)
+
+
+def get_active_chunks() -> list[dict]:
+    """Return ONLY chunks belonging to currently selected active_files."""
+    chunks = st.session_state.chunks or []
+    active = st.session_state.active_files or []
+    if not chunks or not active:
+        return []
+    allowed = {_clean_source_name(f).lower() for f in active}
+    return [
+        c for c in chunks
+        if _clean_source_name(c.get("source", "")).lower() in allowed
+    ]
+
 
 # ─── Header & Workflow Progression ───────────────────────────
 st.markdown(
@@ -139,7 +333,10 @@ def render_supporting_evidence(sources: list):
 
     st.markdown("**Supporting evidence**")
     for idx, src in enumerate(sources, start=1):
-        filename = src.get("source", "Document")
+        filename = _clean_source_name(
+            src.get("source") or src.get("filename") or src.get("file_name"),
+            fallback="Document"
+        )
         place = src.get("place") or src.get("label") or f"Page {src.get('page', '?')}"
         full_passage = src.get("passage") or src.get("snippet", "")
         words = full_passage.split()
@@ -168,7 +365,10 @@ def render_revise_sources(sources: list):
     with st.expander(f"Supporting source passages ({len(sources)})"):
         for src in sources:
             if isinstance(src, dict):
-                name = src.get("source", "Document")
+                name = _clean_source_name(
+                    src.get("source") or src.get("filename") or src.get("file_name"),
+                    fallback="Document"
+                )
                 low = name.lower()
                 if src.get("label"):
                     place = src["label"]
@@ -189,9 +389,11 @@ def quiz_to_markdown(q_data: dict) -> str:
     for i, q in enumerate(q_data.get("questions", []), start=1):
         if q_data.get("type") == "MCQs":
             lines.append(f"**Q{i}. {q.get('question', '')}**")
-            for opt, text in (q.get("options") or {}).items():
+            opts = _normalize_mcq_options(q.get("options"))
+            correct_letter = _extract_correct_letter(q, opts)
+            for opt, text in opts.items():
                 lines.append(f"- {opt}. {text}")
-            lines.append(f"Answer: {q.get('correct', '')}")
+            lines.append(f"Answer: {correct_letter}")
             if q.get("explanation"):
                 lines.append(f"Explanation: {q['explanation']}")
             if q.get("source_ref"):
@@ -229,7 +431,9 @@ def load_sample_pack():
             st.write("Step 1/2: Extracting text from sample documents...")
             all_chunks = []
             for name in SAMPLE_FILES:
-                all_chunks.extend(process_file(os.path.join(SAMPLE_DIR, name)))
+                clean_name = _clean_source_name(name)
+                file_chunks = process_file(os.path.join(SAMPLE_DIR, clean_name))
+                all_chunks.extend(_normalize_chunks_source(file_chunks, forced_name=clean_name))
             if not all_chunks:
                 status.update(label="Extraction failed", state="error")
                 st.error("No text could be extracted from the sample files.")
@@ -237,10 +441,15 @@ def load_sample_pack():
 
             st.write(f"Step 2/2: Building FAISS vector index ({len(all_chunks)} passages)...")
             build_faiss_index(all_chunks)
-            index, chunks = load_faiss_index()
+            index, chunks = load_faiss_index(FAISS_INDEX_PATH)
+            chunks = _normalize_chunks_source(chunks)
             st.session_state.index = index
             st.session_state.chunks = chunks
-            st.session_state.active_files = list(SAMPLE_FILES)
+            st.session_state.all_files = [_clean_source_name(n) for n in SAMPLE_FILES]
+            st.session_state.active_files = list(st.session_state.all_files)
+            st.session_state.last_quiz = None
+            st.session_state.quiz_submitted = False
+            st.session_state.followup_cache = {}
             status.update(label="Document ready", state="complete", expanded=False)
         except Exception as e:
             status.update(label="Setup failed", state="error")
@@ -276,12 +485,22 @@ with st.sidebar:
         unsafe_allow_html=True
     )
 
-    # Visible Document Ready State + Active File List
-    if st.session_state.index is not None and st.session_state.active_files:
-        st.success(f"Document ready ({len(st.session_state.chunks)} passages indexed)")
-        st.caption("**Selected files:**")
-        for fname in st.session_state.active_files:
-            st.markdown(f"<div style='font-size:0.8rem; color:#334155; padding-left:6px;'>• {fname}</div>", unsafe_allow_html=True)
+    # Visible Document Ready State + Active File Selector
+    if st.session_state.index is not None and st.session_state.all_files:
+        active_chunks_preview = get_active_chunks()
+        st.success(f"Document ready ({len(active_chunks_preview)} active passages)")
+        selected = st.multiselect(
+            "Selected files",
+            options=st.session_state.all_files,
+            default=[f for f in st.session_state.active_files if f in st.session_state.all_files],
+        )
+        if selected != st.session_state.active_files:
+            st.session_state.active_files = selected
+            st.session_state.last_quiz = None
+            st.session_state.quiz_submitted = False
+            st.session_state.followup_cache = {}
+            st.session_state.last_summary = None
+            st.rerun()
         st.divider()
 
     st.header("1. Upload Material")
@@ -297,16 +516,19 @@ with st.sidebar:
         with st.status("Processing uploaded files...", expanded=True) as status:
             try:
                 st.write("Step 1/2: Extracting text and page/slide locations...")
+                if os.path.exists(UPLOAD_DIR):
+                    shutil.rmtree(UPLOAD_DIR, ignore_errors=True)
                 os.makedirs(UPLOAD_DIR, exist_ok=True)
                 all_chunks = []
                 names = []
                 for uploaded_file in uploaded_files:
-                    save_path = os.path.join(UPLOAD_DIR, uploaded_file.name)
+                    clean_name = _clean_source_name(uploaded_file.name)
+                    save_path = os.path.join(UPLOAD_DIR, clean_name)
                     with open(save_path, "wb") as f:
                         f.write(uploaded_file.getbuffer())
                     chunks = process_file(save_path)
-                    all_chunks.extend(chunks)
-                    names.append(uploaded_file.name)
+                    all_chunks.extend(_normalize_chunks_source(chunks, forced_name=clean_name))
+                    names.append(clean_name)
 
                 if not all_chunks:
                     status.update(label="Extraction failed", state="error")
@@ -314,10 +536,16 @@ with st.sidebar:
                 else:
                     st.write(f"Step 2/2: Indexing {len(all_chunks)} passages into FAISS...")
                     build_faiss_index(all_chunks)
-                    index, chunks = load_faiss_index()
+                    index, chunks = load_faiss_index(FAISS_INDEX_PATH)
+                    chunks = _normalize_chunks_source(chunks)
                     st.session_state.index = index
                     st.session_state.chunks = chunks
-                    st.session_state.active_files = names
+                    st.session_state.all_files = names
+                    st.session_state.active_files = list(names)
+                    st.session_state.last_quiz = None
+                    st.session_state.quiz_submitted = False
+                    st.session_state.followup_cache = {}
+                    st.session_state.last_summary = None
                     status.update(label="Document ready", state="complete", expanded=False)
             except Exception as e:
                 status.update(label="Processing failed", state="error")
@@ -376,6 +604,8 @@ with st.sidebar:
         )
 
 
+active_chunks = get_active_chunks()
+
 # ─── Main Tabs ───────────────────────────────────────────────
 tab1, tab2, tab3, tab4 = st.tabs(["Ask", "Practise", "Summarise", "Revise"])
 
@@ -384,8 +614,8 @@ with tab1:
     st.subheader("Ask your course material")
     st.caption("Every supported answer displays its exact source file, page or slide number, and expandable supporting passage.")
 
-    if st.session_state.index is None:
-        st.info("Upload and process a document in the sidebar (or load the sample course pack) to begin.")
+    if st.session_state.index is None or not active_chunks:
+        st.info("Upload and select at least one document in the sidebar to begin.")
     else:
         for chat in st.session_state.chat_history:
             with st.chat_message("user"):
@@ -397,18 +627,46 @@ with tab1:
                 if chat.get("supported", True) and chat.get("sources"):
                     render_supporting_evidence(chat["sources"])
 
+        question = st.chat_input(
+            "Ask a question from your selected course material...",
+            disabled=st.session_state.is_busy
+        )
+        if question and not st.session_state.is_busy:
+            st.session_state.is_busy = True
+            with st.spinner("Searching lecture passages and generating grounded answer..."):
+                # CHANGED #1 (kept as active_chunks): Ask tab passes active_chunks directly to answer_question.
+                result = answer_question(
+                    question,
+                    st.session_state.index,
+                    active_chunks,
+                    chat_history=st.session_state.chat_history
+                )
+            st.session_state.is_busy = False
+
+            if result.get("error"):
+                st.error(result["message"])
+            else:
+                st.session_state.chat_history.append({
+                    "question": question,
+                    "supported": result.get("supported", True),
+                    "answer": result["answer"],
+                    "sources": result["sources"],
+                    "relevance": result["relevance"],
+                })
+                st.rerun()
+
 # ─── TAB 2: PRACTISE (Attempt -> Explain -> Practise Again & Exam Practice) ───
 with tab2:
     st.subheader("Exam & Concept Practice")
     st.caption("Test your understanding before viewing solutions, or practise structured 2-, 5-, and 10-mark university exam questions.")
 
-    if st.session_state.index is None:
-        st.info("Upload and process a document in the sidebar to generate practice questions.")
+    if st.session_state.index is None or not active_chunks:
+        st.info("Upload and select at least one document in the sidebar to generate practice questions.")
     else:
         practice_mode = st.selectbox(
             "Practice Format",
             [
-                "5-Question Quiz (Attempt → Explain → Practise Again)",
+                "Multiple Choice Quiz (Attempt → Explain → Practise Again)",
                 "2 Marks Practice Questions",
                 "5 Marks Practice Questions",
                 "10 Marks Practice Questions",
@@ -419,7 +677,7 @@ with tab2:
         with col1:
             quiz_topic = st.text_input("Concept or Topic", placeholder="e.g. Deadlock, Shortest Path Routing")
         with col2:
-            if practice_mode.startswith("5-Question"):
+            if practice_mode.startswith("Multiple Choice"):
                 num_q = st.slider("Number of Questions", 3, 10, 5)
             elif practice_mode.startswith("2 Marks"):
                 num_q = st.slider("Number of Questions", 2, 8, 3)
@@ -434,28 +692,37 @@ with tab2:
             else:
                 st.session_state.is_busy = True
                 with st.spinner("Generating grounded practice questions..."):
-                    if practice_mode.startswith("5-Question"):
+                    if practice_mode.startswith("Multiple Choice"):
+                        # CHANGED TO st.session_state.chunks so FAISS index indices stay aligned;
+                        # quiz_generator filters to st.session_state.active_files internally.
                         result = generate_mcqs(
                             quiz_topic, st.session_state.index,
-                            st.session_state.chunks, num_q
+                            st.session_state.chunks, num_q,
+                            active_files=st.session_state.active_files,
                         )
                         q_type = "MCQs"
                     elif practice_mode.startswith("2 Marks"):
-                        result = generate_marks_based_questions(
+                        # CHANGED TO st.session_state.chunks to match full FAISS index indices.
+                        result = _call_marks_generator(
                             quiz_topic, st.session_state.index,
-                            st.session_state.chunks, marks=2, num_questions=num_q
+                            st.session_state.chunks, marks=2, num_questions=num_q,
+                            active_files=st.session_state.active_files,
                         )
                         q_type = "2 Marks Questions"
                     elif practice_mode.startswith("5 Marks"):
-                        result = generate_marks_based_questions(
+                        # CHANGED TO st.session_state.chunks to match full FAISS index indices.
+                        result = _call_marks_generator(
                             quiz_topic, st.session_state.index,
-                            st.session_state.chunks, marks=5, num_questions=num_q
+                            st.session_state.chunks, marks=5, num_questions=num_q,
+                            active_files=st.session_state.active_files,
                         )
                         q_type = "5 Marks Questions"
                     else:
-                        result = generate_marks_based_questions(
+                        # CHANGED TO st.session_state.chunks to match full FAISS index indices.
+                        result = _call_marks_generator(
                             quiz_topic, st.session_state.index,
-                            st.session_state.chunks, marks=10, num_questions=num_q
+                            st.session_state.chunks, marks=10, num_questions=num_q,
+                            active_files=st.session_state.active_files,
                         )
                         q_type = "10 Marks Questions"
 
@@ -490,7 +757,7 @@ with tab2:
                 questions = q_data["questions"]
                 for i, q in enumerate(questions):
                     st.markdown(f"**Q{i+1}. {q['question']}**")
-                    opts = q.get("options", {})
+                    opts = _normalize_mcq_options(q.get("options"))
                     option_labels = [f"{k}. {v}" for k, v in opts.items()]
                     st.radio(
                         f"Choose an option for Q{i+1}",
@@ -507,9 +774,11 @@ with tab2:
                     score = 0
                     missed_indices = []
                     for i, q in enumerate(questions):
+                        opts = _normalize_mcq_options(q.get("options"))
+                        correct_letter = _extract_correct_letter(q, opts)
                         selected = st.session_state.get(f"mcq_choice_{i}")
-                        selected_letter = selected.split(".")[0] if selected else None
-                        if selected_letter == q.get("correct"):
+                        selected_letter = selected.split(".")[0].strip().upper() if selected else None
+                        if correct_letter and selected_letter == correct_letter:
                             score += 1
                         else:
                             missed_indices.append(i)
@@ -521,16 +790,21 @@ with tab2:
 
                     for i, q in enumerate(questions):
                         selected = st.session_state.get(f"mcq_choice_{i}")
-                        selected_letter = selected.split(".")[0] if selected else "None"
-                        correct_letter = q.get("correct")
-                        opts = q.get("options", {})
+                        selected_letter = selected.split(".")[0].strip().upper() if selected else "None"
+                        opts = _normalize_mcq_options(q.get("options"))
+                        correct_letter = _extract_correct_letter(q, opts)
 
                         st.markdown(f"**Q{i+1}. {q['question']}**")
-                        if selected_letter == correct_letter:
+                        if correct_letter and selected_letter == correct_letter:
                             st.success(f"Correct ({correct_letter}. {opts.get(correct_letter, '')}) — {q.get('explanation', '')}")
                         else:
-                            st.error(f"Your answer: {selected or 'Unanswered'} | Correct: {correct_letter}. {opts.get(correct_letter, '')}")
-                            st.info(f"**Explanation:** {q.get('explanation', '')}")
+                            correct_display = (
+                                f"{correct_letter}. {opts.get(correct_letter, '')}".strip(". ")
+                                if correct_letter else "Unavailable in quiz item"
+                            )
+                            st.error(f"Your answer: {selected or 'Unanswered'} | Correct: {correct_display}")
+                            if q.get("explanation"):
+                                st.info(f"**Explanation:** {q.get('explanation', '')}")
 
                         if q.get("source_ref"):
                             st.caption(f"Source: {q['source_ref']}")
@@ -543,10 +817,14 @@ with tab2:
                             if i not in st.session_state.followup_cache:
                                 if st.button(f"Practise one new question on this concept (Q{i+1})", key=f"fup_btn_{i}"):
                                     with st.spinner("Generating follow-up practice question..."):
-                                        res = generate_followup_mcq(
-                                            q["question"],
+                                        # CHANGED TO st.session_state.chunks so FAISS index indices stay aligned;
+                                        # quiz_generator filters to st.session_state.active_files internally.
+                                        res = _call_followup_generator(
+                                            q,
+                                            selected or "None",
                                             st.session_state.index,
-                                            st.session_state.chunks
+                                            st.session_state.chunks,
+                                            active_files=st.session_state.active_files,
                                         )
                                         st.session_state.followup_cache[i] = res
                                         st.rerun()
@@ -555,15 +833,17 @@ with tab2:
                                 if cached.get("error"):
                                     st.warning(cached["message"])
                                 else:
-                                    fq = cached["followup"]
-                                    st.markdown(f"**Follow-up Practice (Q{i+1}):** {fq['question']}")
-                                    f_opts = [f"{k}. {v}" for k, v in fq.get("options", {}).items()]
-                                    f_pick = st.radio("Select follow-up answer:", f_opts, index=None, key=f"fup_radio_{i}")
+                                    fq = cached.get("question") or cached.get("followup") or {}
+                                    st.markdown(f"**Follow-up Practice (Q{i+1}):** {fq.get('question', '')}")
+                                    f_opts = _normalize_mcq_options(fq.get("options"))
+                                    f_labels = [f"{k}. {v}" for k, v in f_opts.items()]
+                                    f_pick = st.radio("Select follow-up answer:", f_labels, index=None, key=f"fup_radio_{i}")
                                     if f_pick:
-                                        if f_pick.split(".")[0] == fq.get("correct"):
+                                        f_correct = _extract_correct_letter(fq, f_opts)
+                                        if f_correct and f_pick.split(".")[0].strip().upper() == f_correct:
                                             st.success(f"Correct! {fq.get('explanation', '')}")
                                         else:
-                                            st.error(f"Correct answer is {fq.get('correct')}. {fq.get('explanation', '')}")
+                                            st.error(f"Correct answer is {f_correct}. {fq.get('explanation', '')}")
                                         if fq.get("source_ref"):
                                             st.caption(f"Source: {fq['source_ref']}")
                         st.divider()
@@ -598,8 +878,8 @@ with tab3:
     st.subheader("Summarise")
     st.caption("Create structured study summaries grounded in your uploaded material.")
 
-    if st.session_state.index is None:
-        st.info("Upload and process a document in the sidebar to summarise topics.")
+    if st.session_state.index is None or not active_chunks:
+        st.info("Upload and select at least one document in the sidebar to summarise topics.")
     else:
         col1, col2 = st.columns(2)
         with col1:
@@ -613,10 +893,11 @@ with tab3:
             else:
                 st.session_state.is_busy = True
                 with st.spinner("Generating grounded summary..."):
+                    # Kept as active_chunks: Summarise tab uses filtered active_chunks.
                     result = summarize_topic(
                         summary_topic,
                         st.session_state.index,
-                        st.session_state.chunks,
+                        active_chunks,
                         summary_mode
                     )
                 st.session_state.is_busy = False
@@ -651,8 +932,8 @@ with tab4:
     st.subheader("Revise")
     st.caption("Convert lecture passages into active-recall flashcards or a one-page revision sheet.")
 
-    if st.session_state.index is None:
-        st.info("Upload and process a document in the sidebar to generate revision material.")
+    if st.session_state.index is None or not active_chunks:
+        st.info("Upload and select at least one document in the sidebar to generate revision material.")
     else:
         rev_topic = st.text_input("Topic", placeholder="e.g. OSI Model", key="rev_topic")
         rev_mode = st.radio("Format", ["Flashcards", "Revision Sheet"], horizontal=True)
@@ -668,14 +949,16 @@ with tab4:
                 st.session_state.is_busy = True
                 with st.spinner("Preparing revision material..."):
                     if rev_mode == "Flashcards":
+                        # Kept as active_chunks: Flashcards use filtered active_chunks.
                         res = generate_flashcards(
                             rev_topic, num_cards,
-                            st.session_state.index, st.session_state.chunks
+                            st.session_state.index, active_chunks
                         )
                     else:
+                        # Kept as active_chunks: Revision sheet uses filtered active_chunks.
                         res = generate_revision_sheet(
                             rev_topic,
-                            st.session_state.index, st.session_state.chunks
+                            st.session_state.index, active_chunks
                         )
                 st.session_state.is_busy = False
 
@@ -722,32 +1005,3 @@ with tab4:
 
         if st.session_state.revise_sources:
             render_revise_sources(st.session_state.revise_sources)
-
-# ─── Bottom Chat Input (Docked Outside Tabs) ──────────────────
-if st.session_state.index is not None:
-    question = st.chat_input(
-        "Ask a question from your selected course material...",
-        disabled=st.session_state.is_busy
-    )
-    if question and not st.session_state.is_busy:
-        st.session_state.is_busy = True
-        with st.spinner("Searching lecture passages and generating grounded answer..."):
-            result = answer_question(
-                question,
-                st.session_state.index,
-                st.session_state.chunks,
-                chat_history=st.session_state.chat_history
-            )
-        st.session_state.is_busy = False
-
-        if result.get("error"):
-            st.error(result["message"])
-        else:
-            st.session_state.chat_history.append({
-                "question": question,
-                "supported": result.get("supported", True),
-                "answer": result["answer"],
-                "sources": result["sources"],
-                "relevance": result["relevance"],
-            })
-            st.rerun()

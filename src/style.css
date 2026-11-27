@@ -9,6 +9,7 @@
     --slate-900:   #0F172A;
     --slate-600:   #475569;
     --slate-400:   #94A3B8;
+    --slate-200:   #E2E8F0;
     --slate-100:   #F1F5F9;
     --slate-50:    #F8FAFC;
     --white:       #FFFFFF;
@@ -73,6 +74,10 @@ footer,
 /* ─── App Header ────────────────────────────────────────────── */
 [data-testid="stAppViewContainer"] > section:first-child {
     padding-top: 1.5rem;
+}
+
+.main .block-container {
+    padding-bottom: 5rem !important;
 }
 
 h1 {
@@ -178,29 +183,61 @@ h2, h3 {
     color: var(--slate-900) !important;
 }
 
-/* ─── Chat Input Fix (Removes Double Focus Border) ─────────── */
+/* ─── Chat Input (Fixed Bottom on Ask Tab + Soft Shadow) ──── */
 [data-testid="stChatInput"] {
-    border-radius: var(--radius-md) !important;
-    border: 1.5px solid var(--slate-100) !important;
-    box-shadow: var(--shadow-md) !important;
-    background: var(--white) !important;
+    position: fixed !important;
+    left: calc(var(--sidebar-offset, 0px) + 1.5rem) !important;
+    right: 1.5rem !important;
+    bottom: 14px !important;
+    z-index: 999 !important;
+    background: transparent !important;
+    border: none !important;
+    border-radius: 12px !important;
+    box-shadow: none !important;
     outline: none !important;
+    padding: 0 !important;
 }
 
+[data-testid="stChatInput"]:hover,
 [data-testid="stChatInput"]:focus-within {
+    border-radius: 12px !important;
+    box-shadow: none !important;
+    outline: none !important;
+}
+
+[data-testid="stChatInput"] > div {
+    border-radius: 12px !important;
+    border: 1px solid #E2E8F0 !important;
+    background-color: var(--white) !important;
+    box-shadow: 0 6px 20px rgba(15, 23, 42, 0.08), 0 2px 6px rgba(15, 23, 42, 0.04) !important;
+    outline: none !important;
+    transition: border-color 0.15s ease, box-shadow 0.15s ease !important;
+}
+
+[data-testid="stChatInput"] > div:hover {
+    border-color: #CBD5E1 !important;
+    box-shadow: 0 8px 24px rgba(15, 23, 42, 0.1), 0 2px 8px rgba(15, 23, 42, 0.05) !important;
+    outline: none !important;
+}
+
+[data-testid="stChatInput"] > div:focus-within {
     border-color: var(--blue-600) !important;
-    box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.2) !important;
+    border-radius: 12px !important;
+    box-shadow: 0 8px 24px rgba(37, 99, 235, 0.12), 0 0 0 2px rgba(37, 99, 235, 0.16) !important;
     outline: none !important;
 }
 
-[data-testid="stChatInput"] textarea {
-    outline: none !important;
-    box-shadow: none !important;
-}
-
+[data-testid="stChatInput"] > div > div,
+[data-testid="stChatInput"] > div > div:hover,
+[data-testid="stChatInput"] > div > div:focus-within,
+[data-testid="stChatInput"] textarea,
+[data-testid="stChatInput"] textarea:hover,
 [data-testid="stChatInput"] textarea:focus {
-    outline: none !important;
+    border: none !important;
+    border-radius: 10px !important;
+    background: transparent !important;
     box-shadow: none !important;
+    outline: none !important;
 }
 
 /* ─── Text Inputs ───────────────────────────────────────────── */
