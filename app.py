@@ -6,7 +6,7 @@ import streamlit as st
 import streamlit.components.v1 as components
 from config import UPLOAD_DIR, FAISS_INDEX_PATH, LLM_MODEL, CHUNK_SIZE, CHUNK_OVERLAP, TOP_K_RESULTS
 from src.pdf_processor import process_file
-from src.embeddings import build_faiss_index, load_faiss_index, index_exists
+from src.embeddings import build_faiss_index, load_faiss_index
 from src.retriever import answer_question
 from src.quiz_generator import (
     generate_mcqs,
@@ -254,8 +254,15 @@ for k, v in defaults.items():
         st.session_state[k] = v
 
 # Recover active file list if index already exists on disk
-if st.session_state.index is None and index_exists(FAISS_INDEX_PATH):
-    idx, chks = load_faiss_index(FAISS_INDEX_PATH)
+index_path_str = str(FAISS_INDEX_PATH).strip() if FAISS_INDEX_PATH else ""
+has_disk_index = bool(
+    index_path_str
+    and os.path.isfile(os.path.join(index_path_str, "index.faiss"))
+    and os.path.isfile(os.path.join(index_path_str, "chunks.pkl"))
+)
+
+if st.session_state.index is None and has_disk_index:
+    idx, chks = load_faiss_index(index_path_str)
     chks = _normalize_chunks_source(chks)
     st.session_state.index = idx
     st.session_state.chunks = chks
@@ -634,7 +641,6 @@ with tab1:
         if question and not st.session_state.is_busy:
             st.session_state.is_busy = True
             with st.spinner("Searching lecture passages and generating grounded answer..."):
-                # CHANGED #1 (kept as active_chunks): Ask tab passes active_chunks directly to answer_question.
                 result = answer_question(
                     question,
                     st.session_state.index,
@@ -693,8 +699,6 @@ with tab2:
                 st.session_state.is_busy = True
                 with st.spinner("Generating grounded practice questions..."):
                     if practice_mode.startswith("Multiple Choice"):
-                        # CHANGED TO st.session_state.chunks so FAISS index indices stay aligned;
-                        # quiz_generator filters to st.session_state.active_files internally.
                         result = generate_mcqs(
                             quiz_topic, st.session_state.index,
                             st.session_state.chunks, num_q,
@@ -702,7 +706,6 @@ with tab2:
                         )
                         q_type = "MCQs"
                     elif practice_mode.startswith("2 Marks"):
-                        # CHANGED TO st.session_state.chunks to match full FAISS index indices.
                         result = _call_marks_generator(
                             quiz_topic, st.session_state.index,
                             st.session_state.chunks, marks=2, num_questions=num_q,
@@ -710,7 +713,6 @@ with tab2:
                         )
                         q_type = "2 Marks Questions"
                     elif practice_mode.startswith("5 Marks"):
-                        # CHANGED TO st.session_state.chunks to match full FAISS index indices.
                         result = _call_marks_generator(
                             quiz_topic, st.session_state.index,
                             st.session_state.chunks, marks=5, num_questions=num_q,
@@ -718,7 +720,6 @@ with tab2:
                         )
                         q_type = "5 Marks Questions"
                     else:
-                        # CHANGED TO st.session_state.chunks to match full FAISS index indices.
                         result = _call_marks_generator(
                             quiz_topic, st.session_state.index,
                             st.session_state.chunks, marks=10, num_questions=num_q,
@@ -817,8 +818,6 @@ with tab2:
                             if i not in st.session_state.followup_cache:
                                 if st.button(f"Practise one new question on this concept (Q{i+1})", key=f"fup_btn_{i}"):
                                     with st.spinner("Generating follow-up practice question..."):
-                                        # CHANGED TO st.session_state.chunks so FAISS index indices stay aligned;
-                                        # quiz_generator filters to st.session_state.active_files internally.
                                         res = _call_followup_generator(
                                             q,
                                             selected or "None",
@@ -893,7 +892,6 @@ with tab3:
             else:
                 st.session_state.is_busy = True
                 with st.spinner("Generating grounded summary..."):
-                    # Kept as active_chunks: Summarise tab uses filtered active_chunks.
                     result = summarize_topic(
                         summary_topic,
                         st.session_state.index,
@@ -949,13 +947,11 @@ with tab4:
                 st.session_state.is_busy = True
                 with st.spinner("Preparing revision material..."):
                     if rev_mode == "Flashcards":
-                        # Kept as active_chunks: Flashcards use filtered active_chunks.
                         res = generate_flashcards(
                             rev_topic, num_cards,
                             st.session_state.index, active_chunks
                         )
                     else:
-                        # Kept as active_chunks: Revision sheet uses filtered active_chunks.
                         res = generate_revision_sheet(
                             rev_topic,
                             st.session_state.index, active_chunks
