@@ -262,13 +262,21 @@ has_disk_index = bool(
 )
 
 if st.session_state.index is None and has_disk_index:
-    idx, chks = load_faiss_index(index_path_str)
-    chks = _normalize_chunks_source(chks)
-    st.session_state.index = idx
-    st.session_state.chunks = chks
-    recovered = sorted({c["source"] for c in chks})
-    st.session_state.all_files = recovered
-    st.session_state.active_files = list(recovered)
+    try:
+        try:
+            idx, chks = load_faiss_index(index_path_str)
+        except TypeError:
+            idx, chks = load_faiss_index()
+        if idx is not None and chks:
+            chks = _normalize_chunks_source(chks)
+            st.session_state.index = idx
+            st.session_state.chunks = chks
+            recovered = sorted({c["source"] for c in chks})
+            st.session_state.all_files = recovered
+            st.session_state.active_files = list(recovered)
+    except Exception:
+        st.session_state.index = None
+        st.session_state.chunks = None
 
 
 def get_active_chunks() -> list[dict]:
